@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 // fallback numbers never enter the cache. The year is part of the cache key.
 const getLiveCount = unstable_cache(
   fetchLetterboxdCount,
-  ['letterboxd-live-counts-v2'],
+  ['letterboxd-live-counts-v3'],
   { revalidate: 3600 }
 );
 
