@@ -93,7 +93,7 @@ export default function Website() {
                         A couple of APIs & services:
                         <ul className="list-[circle] pl-6">
                             <li>Letterboxd RSS feed for recently watched movie data</li>
-                            <li>Last.fm API for Spotify listening data</li>
+                            <li>Spotify Web API for current and recently played music</li>
                             <li>Deezer API for music artist images</li>
                             <li>Nodemailer for emailing recommendations</li>
                         </ul>

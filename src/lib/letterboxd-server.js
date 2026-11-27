@@ -76,3 +76,77 @@ export async function fetchLetterboxdCount(field, year) {
   }
   return count;
 }
+
+const FAVOURITES_PATH = `${USERNAME}/list/20-favourites/`;
+const FAVOURITES_LIMIT = 20;
+
+async function fetchFilmPoster(link) {
+  const $ = cheerio.load(await fetchPage(new URL(link).pathname.slice(1)));
+
+  // The poster grid is hydrated in the browser. Movie JSON-LD contains the
+  // actual portrait poster; og:image can instead be a landscape backdrop.
+  for (const script of $('script[type="application/ld+json"]').toArray()) {
+    const json = $(script).text()
+      .replace(/^\s*\/\*\s*<!\[CDATA\[\s*\*\/\s*/, '')
+      .replace(/\s*\/\*\s*\]\]>\s*\*\/\s*$/, '');
+    let metadata;
+    try {
+      metadata = JSON.parse(json);
+    } catch {
+      continue;
+    }
+
+    if (metadata?.['@type'] === 'Movie'
+      && typeof metadata.image === 'string'
+      && metadata.image.startsWith('https://a.ltrbxd.com/')) {
+      return metadata.image;
+    }
+  }
+
+  throw new Error(`Letterboxd poster was missing for ${link}`);
+}
+
+export async function fetchLetterboxdFavourites() {
+  const $ = cheerio.load(await fetchPage(FAVOURITES_PATH));
+  const expectedUrl = `https://letterboxd.com/${FAVOURITES_PATH}`;
+  const countMatch = $('meta[name="description"]').attr('content')
+    ?.match(/^A list of ([\d,]+) films?\b/);
+  const count = countMatch ? Number(countMatch[1].replaceAll(',', '')) : null;
+
+  // Reject login/challenge pages and changed markup, but accept an explicitly
+  // empty list. Failures must not replace the last successful cached result.
+  if ($('meta[property="og:url"]').attr('content') !== expectedUrl
+    || !Number.isSafeInteger(count) || count < 0) {
+    throw new Error('Letterboxd favourites list metadata was missing or invalid');
+  }
+
+  const items = $('.poster-list [data-item-slug]').slice(0, FAVOURITES_LIMIT).toArray();
+  if (items.length !== Math.min(count, FAVOURITES_LIMIT)) {
+    throw new Error('Letterboxd favourites list was incomplete');
+  }
+
+  const entries = items.map(item => {
+    const name = $(item).attr('data-item-name')?.match(/^(.+) \((\d{4})\)$/);
+    const path = $(item).attr('data-item-link');
+    if (!name || !/^\/film\/[a-z0-9-]+\/$/i.test(path ?? '')) {
+      throw new Error('Letterboxd favourites contained an invalid film');
+    }
+    return { title: name[1], year: name[2], link: `https://letterboxd.com${path}` };
+  });
+
+  if (new Set(entries.map(movie => movie.link)).size !== entries.length) {
+    throw new Error('Letterboxd favourites contained duplicate films');
+  }
+
+  // Limit concurrent requests while preserving list order. Only return a
+  // complete snapshot, so a failed poster fetch also retains the cached list.
+  const movies = [];
+  for (let index = 0; index < entries.length; index += 4) {
+    const batch = await Promise.all(entries.slice(index, index + 4).map(async movie => ({
+      ...movie,
+      image: await fetchFilmPoster(movie.link)
+    })));
+    movies.push(...batch);
+  }
+  return movies;
+}

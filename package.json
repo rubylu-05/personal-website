@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test:letterboxd": "node --experimental-default-type=module --test src/lib/letterboxd-server.test.js"
+    "test:letterboxd": "node --experimental-default-type=module --test src/lib/letterboxd-server.test.js",
+    "test:spotify": "node --experimental-default-type=module --test src/lib/spotify-server.test.js",
+    "setup:spotify": "node scripts/spotify-setup.mjs"
   },
   "dependencies": {
     "@vercel/analytics": "^1.5.0",

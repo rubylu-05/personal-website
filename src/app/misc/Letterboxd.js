@@ -203,14 +203,17 @@ function Letterboxd() {
                             }}
                         >
                             {movies.map((movie, index) => (
-                                <div
+                                <a
                                     key={`${movie.title}-${index}`}
-                                    className="relative flex-shrink-0 cursor-pointer"
+                                    href={movie.link}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Read my review of ${movie.title} on Letterboxd (opens in a new tab)`}
+                                    className="relative flex-shrink-0 cursor-pointer rounded-2xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary dark:focus-visible:outline-darkSecondary"
                                     style={{
                                         width: `${100 / visibleItems}%`,
                                         padding: '0 0.5rem'
                                     }}
-                                    onClick={() => goToMovie(index)}
                                 >
                                     {/* Shadow Layer */}
                                     <div className="absolute top-0 left-[0.5rem] right-[0.5rem] bottom-0 h-full bg-primary dark:bg-darkSecondary rounded-2xl -z-10 translate-x-[4px] translate-y-[4px]"></div>
@@ -262,7 +265,7 @@ function Letterboxd() {
                                             )}
                                         </div>
                                     </div>
-                                </div>
+                                </a>
                             ))}
                         </div>
                     </div>

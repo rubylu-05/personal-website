@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Impit } from 'impit';
-import { fetchLetterboxdCount } from './letterboxd-server.js';
+import { fetchLetterboxdCount, fetchLetterboxdFavourites } from './letterboxd-server.js';
 
 // Representative markup from the public Letterboxd profile and diary pages.
 const profile = (value, year = 2026) => `
@@ -97,4 +97,109 @@ test('preserves the separate lifetime film count', async (t) => {
     '/rubylu/films/': '<div id="content-nav"><h1 class="section-heading"><span class="tooltip" title="819 films">Films</span></h1></div>'
   });
   assert.equal(await fetchLetterboxdCount('count', 2026), 819);
+});
+
+const favouritesPath = '/rubylu/list/20-favourites/';
+const fly = { title: 'The Fly', year: '1986', slug: 'the-fly-1986' };
+const vampire = { title: 'Let the Right One In', year: '2008', slug: 'let-the-right-one-in' };
+const posterUrl = slug => `https://a.ltrbxd.com/resized/film-poster/${slug}-0-600-0-900-crop.jpg`;
+
+// Representative server HTML: list images are placeholders, and film posters
+// are in JSON-LD wrapped in CDATA comments, not the landscape og:image.
+function favouritesList(films, count = films.length) {
+  return `<meta property="og:url" content="https://letterboxd.com${favouritesPath}">
+    <meta name="description" content="A list of ${count} films compiled on Letterboxd.">
+    <ul class="poster-list">${films.map(film => `
+      <li class="posteritem"><div data-item-slug="${film.slug}"
+        data-item-link="/film/${film.slug}/"
+        data-item-name="${film.title} (${film.year})">
+        <img src="https://s.ltrbxd.com/static/img/empty-poster.png">
+      </div></li>`).join('')}</ul>`;
+}
+
+function filmPage(slug) {
+  return `<meta property="og:image" content="https://a.ltrbxd.com/backdrop.jpg">
+    <script type="application/ld+json">/* <![CDATA[ */
+      ${JSON.stringify({ '@type': 'Movie', image: posterUrl(slug) })}
+    /* ]]> */</script>`;
+}
+
+test('syncs list order, titles, years, exact film links, and portrait posters', async (t) => {
+  mockPages(t, {
+    [favouritesPath]: favouritesList([vampire, fly]),
+    '/film/let-the-right-one-in/': filmPage(vampire.slug),
+    '/film/the-fly-1986/': filmPage(fly.slug)
+  });
+  assert.deepEqual(await fetchLetterboxdFavourites(), [vampire, fly].map(film => ({
+    title: film.title,
+    year: film.year,
+    link: `https://letterboxd.com/film/${film.slug}/`,
+    image: posterUrl(film.slug)
+  })));
+});
+
+test('reflects additions, removals, and reordering on a fresh list fetch', async (t) => {
+  const pages = {
+    [favouritesPath]: favouritesList([fly]),
+    '/film/the-fly-1986/': filmPage(fly.slug),
+    '/film/let-the-right-one-in/': filmPage(vampire.slug)
+  };
+  mockPages(t, pages);
+  assert.deepEqual((await fetchLetterboxdFavourites()).map(film => film.title), [fly.title]);
+  pages[favouritesPath] = favouritesList([vampire, fly]);
+  assert.deepEqual((await fetchLetterboxdFavourites()).map(film => film.title), [vampire.title, fly.title]);
+  pages[favouritesPath] = favouritesList([vampire]);
+  assert.deepEqual((await fetchLetterboxdFavourites()).map(film => film.title), [vampire.title]);
+});
+
+test('limits a larger list to its first 20 films', async (t) => {
+  const films = Array.from({ length: 21 }, (_, index) => ({ title: `Film ${index}`, year: '2000', slug: `film-${index}` }));
+  const pages = { [favouritesPath]: favouritesList(films) };
+  for (const film of films.slice(0, 20)) pages[`/film/${film.slug}/`] = filmPage(film.slug);
+  const requests = mockPages(t, pages);
+  const movies = await fetchLetterboxdFavourites();
+  assert.equal(movies.length, 20);
+  assert.deepEqual(movies.map(movie => movie.title), films.slice(0, 20).map(film => film.title));
+  assert.ok(!requests.includes('/film/film-20/'));
+});
+
+test('accepts an explicitly empty favourites list', async (t) => {
+  const requests = mockPages(t, { [favouritesPath]: favouritesList([]) });
+  assert.deepEqual(await fetchLetterboxdFavourites(), []);
+  assert.deepEqual(requests, [favouritesPath]);
+});
+
+test('rejects unavailable, changed, or incomplete lists instead of caching bad data', async (t) => {
+  for (const page of [
+    new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+    '<title>Just a moment...</title>',
+    '<html>Unexpected page</html>',
+    favouritesList([], 20),
+    favouritesList([fly], 2),
+    favouritesList([fly, fly]),
+    favouritesList([{ ...fly, year: 'unknown' }]),
+    favouritesList([fly]).replace('/film/the-fly-1986/', 'https://example.com/film/the-fly-1986/'),
+    new Error('Request timed out')
+  ]) {
+    const requests = mockPages(t, { [favouritesPath]: page });
+    await assert.rejects(fetchLetterboxdFavourites());
+    assert.deepEqual(requests, [favouritesPath]);
+    t.mock.restoreAll();
+  }
+});
+
+test('rejects the whole snapshot when a poster fetch fails or contains no valid poster', async (t) => {
+  for (const page of [
+    new Response('', { status: 503 }),
+    '<script type="application/ld+json">invalid json</script>',
+    '<meta property="og:image" content="https://a.ltrbxd.com/backdrop.jpg">',
+    '<script type="application/ld+json">{"@type":"Movie","image":"javascript:alert(1)"}</script>'
+  ]) {
+    mockPages(t, {
+      [favouritesPath]: favouritesList([fly]),
+      '/film/the-fly-1986/': page
+    });
+    await assert.rejects(fetchLetterboxdFavourites());
+    t.mock.restoreAll();
+  }
 });

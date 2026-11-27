@@ -66,14 +66,16 @@ export default function RootLayout({ children }) {
 
   const fetchNowPlaying = async () => {
     try {
-      const response = await fetch('/api/lastfm');
+      const response = await fetch('/api/spotify');
+      if (!response.ok) throw new Error('Music data is temporarily unavailable');
       const data = await response.json();
       if (data?.track?.name) {
         setNowPlaying({
-          artist: data.track.artist['#text'] || data.track.artist,
+          artist: data.track.artist,
           track: data.track.name,
-          album: data.track.album?.['#text'],
+          album: data.track.album,
           image: data.track.image,
+          url: data.track.url,
           nowplaying: data.nowplaying
         });
       } else {
@@ -113,7 +115,9 @@ export default function RootLayout({ children }) {
 
   useEffect(() => {
     fetchNowPlaying();
-    const interval = setInterval(fetchNowPlaying, 10000);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') fetchNowPlaying();
+    }, 30000);
     return () => clearInterval(interval);
   }, []);
 
@@ -905,9 +909,9 @@ function NowPlayingDisplay({ nowPlaying }) {
         <div className="text-sm font-body font-light text-[var(--primary)] mb-[-3px] pl-4">
           {nowPlaying.nowplaying ? 'Now Listening on Spotify:' : 'Last Played on Spotify:'}
         </div>
-        <div className="truncate font-heading font-bold text-primary dark:text-darkSecondary tracking-tighter mt-[-2px] mb-[-2px] dark:neon-glow pl-4" title={nowPlaying.track}>
+        <a href={nowPlaying.url || 'https://open.spotify.com/'} target="_blank" rel="noopener noreferrer" className="block truncate font-heading font-bold text-primary dark:text-darkSecondary tracking-tighter mt-[-2px] mb-[-2px] dark:neon-glow pl-4 no-underline hover:opacity-50 dark:hover:opacity-100 dark:hover:text-darkPrimary transition-all" title={nowPlaying.track}>
           {nowPlaying.track}
-        </div>
+        </a>
         <div className="truncate font-body font-light text-sm text-[var(--primary)] mt-[-3px] pl-4" title={nowPlaying.artist}>
           {nowPlaying.artist}
         </div>
