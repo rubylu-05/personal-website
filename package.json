@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "test:letterboxd": "node --experimental-default-type=module --test src/lib/letterboxd-server.test.js",
+    "sync:letterboxd-stats": "node --experimental-default-type=module scripts/letterboxd-sync.mjs",
     "test:spotify": "node --experimental-default-type=module --test src/lib/spotify-server.test.js",
     "setup:spotify": "node scripts/spotify-setup.mjs"
   },

@@ -18,6 +18,12 @@ Favourite Movies follows [20 favourites on Letterboxd](https://letterboxd.com/ru
 
 Run `npm run test:letterboxd` to check the public-page parsers and failure handling.
 
+The About page caches Letterboxd counts for one hour. If Letterboxd blocks Vercel from reading the profile and yearly diary, the server calculates this year's entries from the live unfiltered diary total minus a verified count of entries from earlier years. New logs and rewatches update automatically.
+
+Vercel calls `/api/letterboxd_stats` daily during the 12:00 UTC hour, even without site visitors. At the start of a new year, the unfiltered diary page contains the complete current year, letting the server derive and save that year's baseline automatically. Baselines are cached separately by year in Next.js's persistent Data Cache, refreshed daily when the sources allow it, and retained when refreshes fail. The checked-in snapshot seeds its recorded year; subsequent years need no command or redeploy. The scheduled endpoint is the same read-only public endpoint used by the About page and requires no additional credentials.
+
+`npm run sync:letterboxd-stats` remains a recovery tool if the cache is manually cleared after the year's entries exceed the first diary page, or if you edit older diary entries while the profile is blocked. Run it locally and redeploy in those exceptional cases. The command preserves the existing snapshot if verification fails.
+
 ### Spotify widget
 
 The widget reads `/api/spotify`, which keeps Spotify credentials on the server and returns only song metadata. It shows the current song, or the most recently played song when there is no active player. Server and CDN caching limit upstream requests; visible browser tabs refresh every 30 seconds.

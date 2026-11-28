@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Impit } from 'impit';
-import { fetchLetterboxdCount, fetchLetterboxdFavourites } from './letterboxd-server.js';
+import { fetchLetterboxdCount, fetchLetterboxdFavourites, fetchLetterboxdDiaryBaseline } from './letterboxd-server.js';
+import baseline from './letterboxd-diary-baseline.js';
+import { createLetterboxdStatsCache } from './letterboxd-stats-cache.js';
 
 // Representative markup from the public Letterboxd profile and diary pages.
 const profile = (value, year = 2026) => `
@@ -16,6 +19,22 @@ const diary = (value, year = 2026, noun = 'entries for films') => `
   <div class="filtered-message"><p class="ui-block-heading">
     <span>ruby has</span> logged ${value}&nbsp;${noun} during ${year}.
   </p></div>`;
+
+const diaryPage = (total, years) => `
+  <div id="content-nav"><h1 class="section-heading"><span class="tooltip" title="${total} films">Diary</span></h1></div>
+  <table>${years.map((year, index) => `
+    <tr class="diary-entry-row" data-owner="rubylu" data-viewing-id="${index}" data-production-uid="film:123">
+      <td><a class="daydate" href="/rubylu/diary/films/for/${year}/01/01/">1</a></td>
+    </tr>`).join('')}</table>
+  ${Number(String(total).replaceAll(',', '')) > years.length ? '<div class="pagination"><a class="next" href="/rubylu/diary/films/page/2/">Older</a></div>' : ''}`;
+
+function mockBlockedYearlyPages(t, year, page) {
+  return mockPages(t, {
+    '/rubylu/': new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+    [`/rubylu/diary/for/${year}/`]: '<title>Just a moment...</title>',
+    '/rubylu/diary/': page
+  });
+}
 
 function mockPages(t, pages) {
   const requests = [];
@@ -84,12 +103,163 @@ test('missing or invalid profile values use the diary instead of becoming zero',
   }
 });
 
-test('throws when neither source has a count for the requested year', async (t) => {
+test('uses the live diary total when Cloudflare blocks yearly pages, and reflects new logs', async (t) => {
+  for (const expected of [153, 154, 152, 1234]) {
+    const total = (baseline.previousYearsCount + expected).toLocaleString('en-US');
+    const requests = mockBlockedYearlyPages(t, baseline.year, diaryPage(total, Array(50).fill(baseline.year)));
+    assert.equal(await fetchLetterboxdCount('yearlyCount', baseline.year), expected);
+    assert.deepEqual(requests, ['/rubylu/', `/rubylu/diary/for/${baseline.year}/`, '/rubylu/diary/']);
+    t.mock.restoreAll();
+  }
+});
+
+test('counts small yearly diaries, rewatches, and confirmed zero without a new-year baseline', async (t) => {
+  const year = baseline.year + 1;
+  for (const [total, years, expected] of [
+    [0, [], 0],
+    [2, [year, year], 2],
+    [475, [year, year, year - 1], 2],
+    [475, [year - 1, year - 1], 0]
+  ]) {
+    mockBlockedYearlyPages(t, year, diaryPage(total, years));
+    assert.equal(await fetchLetterboxdCount('yearlyCount', year), expected);
+    t.mock.restoreAll();
+  }
+});
+
+test('rejects challenged, malformed, incomplete, or inconsistent diaries', async (t) => {
+  const year = baseline.year;
+  const valid = diaryPage(baseline.previousYearsCount + 153, [year, year]);
+  for (const page of [
+    new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+    '<title>Just a moment...</title>',
+    '<html>No diary</html>',
+    ...['-1', '12.5', 'unknown'].map(total => diaryPage(total, [])),
+    diaryPage(475, []),
+    diaryPage(1, [year, year]),
+    diaryPage(475, [year - 1, year]),
+    diaryPage(baseline.previousYearsCount + 1, [year, year]),
+    valid.replace('data-viewing-id="1"', 'data-viewing-id="0"'),
+    valid.replace('data-owner="rubylu"', 'data-owner="someone-else"'),
+    valid.replace('class="daydate"', 'class="unknown"'),
+    valid.replace('class="next"', 'class="unknown"')
+  ]) {
+    mockBlockedYearlyPages(t, year, page);
+    await assert.rejects(fetchLetterboxdCount('yearlyCount', year), /profile:.*diary:.*diary-total:/);
+    t.mock.restoreAll();
+  }
+});
+
+test('does not apply a previous year’s baseline to a new year', async (t) => {
+  const year = baseline.year + 1;
+  mockBlockedYearlyPages(t, year, diaryPage(525, Array(50).fill(year)));
+  await assert.rejects(fetchLetterboxdCount('yearlyCount', year), /verified diary baseline/);
+});
+
+test('refreshes a large yearly diary baseline from direct sources and refuses a blocked profile', async (t) => {
+  mockPages(t, { '/rubylu/': profile(153), '/rubylu/diary/': diaryPage(475, [2026]) });
+  assert.equal((await fetchLetterboxdDiaryBaseline(2026)).previousYearsCount, 322);
+  t.mock.restoreAll();
+  const requests = mockBlockedYearlyPages(t, 2026, diaryPage(475, [2026]));
+  await assert.rejects(fetchLetterboxdDiaryBaseline(2026), /Cloudflare challenge/);
+  assert.deepEqual(requests, ['/rubylu/diary/', '/rubylu/']);
+});
+
+test('initializes a new-year baseline from the unfiltered diary despite a blocked profile', async (t) => {
+  const year = baseline.year + 1;
+  for (const [total, years, expected] of [
+    [475, [year - 1, year - 1], 475],
+    [477, [year, year, year - 1], 475],
+    [0, [], 0],
+    [2, [year, year], 0]
+  ]) {
+    const requests = mockBlockedYearlyPages(t, year, diaryPage(total, years));
+    const result = await fetchLetterboxdDiaryBaseline(year);
+    assert.equal(result.year, year);
+    assert.equal(result.previousYearsCount, expected);
+    assert.deepEqual(requests, ['/rubylu/diary/']);
+    t.mock.restoreAll();
+  }
+});
+
+test('does not turn future-dated entries or a changed diary into a baseline', async (t) => {
+  mockPages(t, { '/rubylu/diary/': diaryPage(477, [2027, 2026, 2025]) });
+  await assert.rejects(fetchLetterboxdDiaryBaseline(2026), /future-dated/);
+  t.mock.restoreAll();
+  const pages = { '/rubylu/': profile(153), '/rubylu/diary/': diaryPage(475, [2026]) };
+  t.mock.method(Impit.prototype, 'fetch', async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/rubylu/') pages['/rubylu/diary/'] = diaryPage(476, [2026]);
+    return new Response(pages[path]);
+  });
+  await assert.rejects(fetchLetterboxdDiaryBaseline(2026), /changed while reading/);
+});
+
+// Exercise the cache contract: expiring counts, retaining successful baselines
+// on refresh failures, and forbidding the nested cache reads Next.js bypasses.
+function persistentTestCache() {
+  let now = 0;
+  const insideCache = new AsyncLocalStorage();
+  const records = new Map();
+  return {
+    advance: seconds => { now += seconds; },
+    cache: (fetchValue, keyParts, { revalidate }) => async (...args) => {
+      assert.ok(!insideCache.getStore(), 'Baseline reads must not be nested in the count cache');
+      const key = JSON.stringify([fetchValue.toString(), keyParts, args]);
+      const previous = records.get(key);
+      if (previous && now - previous.at < revalidate) return previous.value;
+      try {
+        const value = await insideCache.run(true, () => fetchValue(...args));
+        records.set(key, { value, at: now });
+        return value;
+      } catch (error) {
+        if (previous) return previous.value;
+        throw error;
+      }
+    }
+  };
+}
+
+test('retains January baselines beyond 50 entries and rolls over automatically again the next year', async (t) => {
+  const year = baseline.year + 1;
+  const pages = {
+    '/rubylu/': '<title>Just a moment...</title>',
+    [`/rubylu/diary/for/${year}/`]: '<title>Just a moment...</title>',
+    [`/rubylu/diary/for/${year + 1}/`]: '<title>Just a moment...</title>',
+    '/rubylu/films/': '<div id="content-nav"><h1 class="section-heading"><span class="tooltip" title="839 films">Films</span></h1></div>',
+    '/rubylu/diary/': diaryPage(477, [year, year, year - 1])
+  };
+  mockPages(t, pages);
+  const clock = persistentTestCache();
+  let stats = createLetterboxdStatsCache(clock.cache);
+  assert.deepEqual((await stats(year)).map(result => result.value), [839, 2]);
+
+  // A correction to an older entry while January is still visible is captured.
+  clock.advance(86401);
+  pages['/rubylu/diary/'] = diaryPage(478, [year, year, year - 1]);
+  assert.equal((await stats(year))[1].value, 2);
+
+  clock.advance(30 * 86400);
+  pages['/rubylu/diary/'] = diaryPage(536, Array(50).fill(year));
+  stats = createLetterboxdStatsCache(clock.cache); // New server instance, same persistent cache.
+  assert.equal((await stats(year))[1].value, 60);
+
+  // The next year gets its own baseline, not the old year's cached one.
+  clock.advance(365 * 86400);
+  pages['/rubylu/diary/'] = diaryPage(538, [year + 1, year + 1, year]);
+  assert.equal((await stats(year + 1))[1].value, 2);
+  clock.advance(30 * 86400);
+  pages['/rubylu/diary/'] = diaryPage(596, Array(50).fill(year + 1));
+  assert.equal((await stats(year + 1))[1].value, 60);
+});
+
+test('throws when no source has a count for the requested year', async (t) => {
   mockPages(t, {
     '/rubylu/': profile(135),
-    '/rubylu/diary/for/2027/': diary(135)
+    '/rubylu/diary/for/2027/': diary(135),
+    '/rubylu/diary/': '<html>No diary</html>'
   });
-  await assert.rejects(fetchLetterboxdCount('yearlyCount', 2027), /profile:.*diary:/);
+  await assert.rejects(fetchLetterboxdCount('yearlyCount', 2027), /profile:.*diary:.*diary-total:/);
 });
 
 test('preserves the separate lifetime film count', async (t) => {

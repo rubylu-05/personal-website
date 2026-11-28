@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { Impit } from 'impit';
+import diaryBaseline from './letterboxd-diary-baseline.js';
 
 const USERNAME = 'rubylu';
 // Match browser TLS/HTTP behavior as well as headers. No login cookies are used.
@@ -31,21 +32,104 @@ function isValidCount(count, field) {
   return Number.isSafeInteger(count) && count >= 0 && (field !== 'count' || count > 0);
 }
 
-async function fetchYearlyCount(year) {
+function profileYearlyCount($, year) {
+  const value = $(`.profile-statistic a[href="/${USERNAME}/diary/for/${year}/"] .value`).text().trim();
+  const count = /^[\d,]+$/.test(value) ? extractCount(value) : null;
+  if (!isValidCount(count, 'yearlyCount')) {
+    throw new Error(`Profile statistic for ${year} was missing or invalid`);
+  }
+  return count;
+}
+
+function diaryTotal($) {
+  const tooltip = $('#content-nav .section-heading .tooltip');
+  const label = (tooltip.attr('title') ?? tooltip.attr('data-original-title'))?.trim();
+  const match = label?.match(/^([\d,]+)\s+films?$/i);
+  const count = match ? extractCount(match[1]) : null;
+  if (!isValidCount(count, 'yearlyCount')) throw new Error('Diary total was missing or invalid');
+  return count;
+}
+
+function readDiaryPage($) {
+  const total = diaryTotal($);
+  const rows = $('.diary-entry-row').toArray();
+  const ids = new Set();
+  const years = rows.map(row => {
+    const id = $(row).attr('data-viewing-id');
+    const date = $(row).find('a.daydate').attr('href');
+    const match = date?.match(new RegExp(`^/${USERNAME}/diary/films/for/(\\d{4})/\\d{2}/\\d{2}/$`));
+    if (!id || ids.has(id) || $(row).attr('data-owner') !== USERNAME || !match) {
+      throw new Error('Diary contained an invalid or duplicate entry');
+    }
+    ids.add(id);
+    return Number(match[1]);
+  });
+  if (rows.length > total || (total > 0 && !rows.length)
+    || years.some((value, index) => index > 0 && value > years[index - 1])) {
+    throw new Error('Diary entries were incomplete or out of order');
+  }
+  return { total, years, hasMore: $('.pagination a.next').length > 0 };
+}
+
+function completeYearlyCount({ total, years }, year) {
+  return years.length === total || years.at(-1) < year
+    ? years.filter(value => value === year).length
+    : null;
+}
+
+// In January the unfiltered first page includes the previous year, so we can
+// establish the new baseline even when Cloudflare blocks the profile. Never
+// derive a baseline from an incomplete year or from the baseline it replaces.
+export async function fetchLetterboxdDiaryBaseline(year) {
+  const diary = readDiaryPage(cheerio.load(await fetchPage(`${USERNAME}/diary/`)));
+  if (diary.years.some(value => value > year)) {
+    throw new Error('Cannot derive a historical baseline from future-dated entries');
+  }
+  let yearlyCount = completeYearlyCount(diary, year);
+  if (yearlyCount === null) {
+    yearlyCount = profileYearlyCount(cheerio.load(await fetchPage(`${USERNAME}/`)), year);
+    const confirmedTotal = diaryTotal(cheerio.load(await fetchPage(`${USERNAME}/diary/`)));
+    if (diary.total !== confirmedTotal || diary.total < yearlyCount) {
+      throw new Error('Diary changed while reading the baseline; retry the sync');
+    }
+  }
+  return { year, previousYearsCount: diary.total - yearlyCount, verifiedAt: new Date().toISOString() };
+}
+
+async function fetchYearlyCountFromDiaryTotal(year, baseline) {
+  const diary = readDiaryPage(cheerio.load(await fetchPage(`${USERNAME}/diary/`)));
+  const { total, years, hasMore } = diary;
+
+  // When the entire year fits on page one, count dated entries directly. This
+  // also handles January and explicit zero counts without last year's baseline.
+  const completeCount = completeYearlyCount(diary, year);
+  if (completeCount !== null) return completeCount;
+
+  // The unfiltered diary is accessible from Vercel even when filtered pages
+  // and pagination are challenged. Earlier years form a fixed baseline; each
+  // new current-year entry (including a rewatch) increases the live total.
+  // The route supplies the current year's persisted baseline.
+  if (baseline?.year !== year || !isValidCount(baseline.previousYearsCount, 'yearlyCount')
+    || years.some(value => value !== year) || !hasMore) {
+    throw new Error(`A verified diary baseline for ${year} is required`);
+  }
+  const count = total - baseline.previousYearsCount;
+  if (count < years.length) throw new Error('Diary total conflicts with the historical baseline');
+  return count;
+}
+
+async function fetchYearlyCount(year, baseline) {
   const errors = [];
   try {
     const $ = cheerio.load(await fetchPage(`${USERNAME}/`));
     // Read the same statistic shown on the profile. Match the year in its link
     // so a cached profile from December cannot supply last year's count in January.
-    const value = $(`.profile-statistic a[href="/${USERNAME}/diary/for/${year}/"] .value`).text().trim();
-    const count = /^[\d,]+$/.test(value) ? extractCount(value) : null;
-    if (isValidCount(count, 'yearlyCount')) return count;
-    throw new Error(`Profile statistic for ${year} was missing or invalid`);
+    return profileYearlyCount($, year);
   } catch (error) {
     errors.push(`profile: ${error.message}`);
   }
 
-  // Either public page can fail independently; try another live source before
+  // Public pages can fail independently; try another live source before
   // letting the route use its fallback. Never cache a failed fetch as a success.
   try {
     const $ = cheerio.load(await fetchPage(`${USERNAME}/diary/for/${year}/`));
@@ -58,11 +142,17 @@ async function fetchYearlyCount(year) {
     errors.push(`diary: ${error.message}`);
   }
 
+  try {
+    return await fetchYearlyCountFromDiaryTotal(year, baseline);
+  } catch (error) {
+    errors.push(`diary-total: ${error.message}`);
+  }
+
   throw new Error(`Failed to fetch Letterboxd yearlyCount (${errors.join('; ')})`);
 }
 
-export async function fetchLetterboxdCount(field, year) {
-  if (field === 'yearlyCount') return fetchYearlyCount(year);
+export async function fetchLetterboxdCount(field, year, baseline = diaryBaseline) {
+  if (field === 'yearlyCount') return fetchYearlyCount(year, baseline);
 
   const $ = cheerio.load(await fetchPage(`${USERNAME}/films/`));
   const heading = $('#content-nav .section-heading');

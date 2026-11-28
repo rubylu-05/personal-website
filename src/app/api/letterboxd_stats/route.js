@@ -1,21 +1,18 @@
 import { unstable_cache } from 'next/cache';
 import { withLetterboxdFallbacks } from '../../../lib/letterboxd.js';
-import { fetchLetterboxdCount } from '../../../lib/letterboxd-server.js';
+import { createLetterboxdStatsCache } from '../../../lib/letterboxd-stats-cache.js';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 // Cache successful counts separately. Failed refreshes retain the last success;
 // fallback numbers never enter the cache. The year is part of the cache key.
-const getLiveCount = unstable_cache(
-  fetchLetterboxdCount,
-  ['letterboxd-live-counts-v3'],
-  { revalidate: 3600 }
-);
+const getLiveStats = createLetterboxdStatsCache(unstable_cache);
 
 export async function GET() {
   const year = new Date().getFullYear();
   const fields = ['count', 'yearlyCount'];
-  const results = await Promise.allSettled(fields.map((field) => getLiveCount(field, year)));
+  const results = await getLiveStats(year);
   const stats = {};
   const sources = {};
 
